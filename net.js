@@ -1,4 +1,5 @@
 // Nối mạng qua Firebase bằng REST và EventSource, không dùng thư viện ngoài. File này không đụng tới giao diện.
+import { Cast, Crowd } from './stand.js';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const LINK = { config: null };   // {apiKey, databaseURL, site, token?, account?}: hai mục cuối chỉ để thử với máy chủ giả
 const TOKEN = 'https://securetoken.googleapis.com/v1/token', ACCOUNT = 'https://identitytoolkit.googleapis.com/v1';
@@ -8,6 +9,14 @@ export const TIME = { ask: 10000, aim: 3000, quiet: 50000 };   // quiet: Firebas
 const ask = (url, o = {}, ms = TIME.ask) => { const c = new AbortController(); setTimeout(() => c.abort(), ms); return fetch(url, { ...o, signal: c.signal }); };
 const NOW = { '.sv': 'timestamp' };
 export const randomId = (n, set = 'abcdefghjkmnpqrstuvwxyz23456789') => { const a = crypto.getRandomValues(new Uint8Array(n)); return Array.from(a, v => set[v % set.length]).join(''); };
+
+// Bản chơi trên web nằm cùng tên miền với trang đăng nhập nên hỏi Google ngay tại chỗ: cửa sổ Google tự đóng khi xong, không cần đối chiếu số.
+let google = null; const SDK = 'https://www.gstatic.com/firebasejs/12.0.0/';
+export const canPopup = () => !!(globalThis.BIDA_WEB && LINK.config?.authDomain && !LINK.config.token);
+export const prime = () => google ||= (async () => {   // tải sẵn: trình duyệt chỉ cho mở cửa sổ ngay lúc người chơi bấm nút
+  const [{ initializeApp }, m] = await Promise.all([import(SDK + 'firebase-app.js'), import(SDK + 'firebase-auth.js')]), { apiKey, authDomain } = LINK.config, auth = m.initializeAuth(initializeApp({ apiKey, authDomain }), { persistence: m.inMemoryPersistence, popupRedirectResolver: m.browserPopupRedirectResolver }), who = new m.GoogleAuthProvider(); who.setCustomParameters({ prompt: 'select_account' }); auth.languageCode = 'vi';
+  return () => m.signInWithPopup(auth, who).then(r => r.user.refreshToken);
+})().catch(e => { google = null; throw e; });
 
 // ---- Tài khoản ----
 export class Account {
@@ -26,9 +35,13 @@ export class Account {
   }
   out() { this.refresh = this.id = this.uid = null; this.save(); }
   now() { return Date.now() + this.skew; }
+  async popup(show) {
+    try { this.refresh = await show(); } catch (e) { throw new Error({ 'auth/popup-blocked': 'Trình duyệt đang chặn cửa sổ bật lên. Hãy cho phép rồi bấm lại.', 'auth/popup-closed-by-user': 'Bạn đã đóng cửa sổ Google. Bấm lại để đăng nhập.', 'auth/cancelled-popup-request': 'Bạn đã đóng cửa sổ Google. Bấm lại để đăng nhập.' }[e.code] || 'Chưa đăng nhập được. Kiểm tra mạng rồi thử lại.'); }
+    await this.token(true); return true;
+  }
   // Đăng nhập: mở trang web bằng trình duyệt thật (Google chặn đăng nhập bên trong app), rồi chờ trang đó gửi phiên về qua một ô dùng một lần
   async login(open, onCode, alive) {
-    const id = randomId(40), check = String(crypto.getRandomValues(new Uint32Array(1))[0] % 9000 + 1000); onCode(check); open(`${LINK.config.site}/login.html#${id}.${check}`);
+    const id = randomId(40), check = String(crypto.getRandomValues(new Uint32Array(1))[0] % 9000 + 1000); onCode(check); open(`${LINK.config.site}/login.html#${id}.${check}${globalThis.App ? '.a' : ''}`);
     for (let i = 0; i < 90 && alive(); i++) {
       await sleep(2000); if (!alive()) return false; let d = null; try { const r = await ask(`${LINK.config.databaseURL}/handoff/${id}.json`); if (r.ok) d = await r.json(); } catch { continue; }
       if (d?.r) { fetch(`${LINK.config.databaseURL}/handoff/${id}.json`, { method: 'DELETE' }).catch(() => {}); this.refresh = d.r; await this.token(true); return true; }
@@ -75,9 +88,10 @@ export class Data {
 // Phòng 2 người có guest; phòng 3, 4 người (info.n) thêm chỗ g2, g3. Rời giữa trận thì ghi vào gone chứ không xóa phòng, để người khác đánh tiếp.
 export const SEATS = ['info', 'guest', 'g2', 'g3'];
 export class Room {
-  constructor(data, id, me, hooks) { this.data = data; this.id = id; this.me = me; this.on = hooks; this.next = 0; this.queue = []; this.out = []; this.sending = false; this.info = null; this.guest = null; this.linked = true; this.closed = false; this.aimText = ''; this.aimAt = 0; this.first = true; this.slots = []; this.gone = {}; this.stopped = null; this.begun = false; this.eye = null; this.gears = {}; this.heard = {}; this.slot = 0; }
+  constructor(data, id, me, hooks) { this.data = data; this.id = id; this.me = me; this.on = hooks; this.next = 0; this.queue = []; this.out = []; this.sending = false; this.info = null; this.guest = null; this.linked = true; this.closed = false; this.aimText = ''; this.aimAt = 0; this.first = true; this.slots = []; this.gone = {}; this.stopped = null; this.begun = false; this.eye = null; this.gears = {}; this.heard = {}; this.slot = 0; this.crowd = new Crowd(); this.cast = null; this.films = new Set(); this.filming = false; this.filmAt = 0; }
   static async open(data, me, info, id = randomId(10)) { await data.put(`rooms/${id}/info`, { ...info, host: me, t: NOW }); return id; }
-  static VER = 2;   // bản cũ hơn mức phòng yêu cầu (info.v) thì máy chủ không cho vào, vì không biết giữ luật chung của phòng
+  get fanN() { return this.crowd.n; } get hearts() { return this.crowd.hearts; }
+  static VER = 3;   // bản cũ hơn mức phòng yêu cầu (info.v) thì máy chủ không cho vào, vì không biết giữ luật chung của phòng
   get size() { return this.info?.n || 2; }
   get seat() { return this.info?.host === this.me ? 0 : this.size < 3 ? 1 : this.slots.findIndex(o => o?.uid === this.me); }
   get full() { return this.slots.every(Boolean); }
@@ -98,7 +112,9 @@ export class Room {
     else for (const [n, v] of log) if (n === this.next) { this.next++; if (this.out[0]?.n === n && v.by === this.me) continue; this.queue.push({ by: v.by, ...JSON.parse(v.d) }); }
     if (JSON.stringify(t.gear || {}) !== JSON.stringify(this.gears)) { this.gears = structuredClone(t.gear || {}); this.on.gear?.(); }
     this.readChat(t.chat || {}, fresh);
+    if (t.info.tv) { const more = this.crowd.read(t.fans, this.data.acc.now()); if (more >= 0) this.on.fans?.(this.fanN, this.hearts, more); if (this.seat >= 0) (this.cast ||= new Cast(this)).feed(t, log); }
     const calls = JSON.stringify(t.voice || {}); if (calls !== this.voiceText) { this.voiceText = calls; this.on.voice?.(JSON.parse(calls)); }
+    this.films = new Set(Object.keys(t.aim || {}).filter(u => String(t.aim[u]).endsWith(',film'))); if (fresh && this.films.has(this.me)) this.filming = true;
     const a = t.aim?.[this.eye || this.peer]; if (a && a !== this.peerAim) { this.peerAim = a; const [angle, side, top, elev, x, y, jump] = a.split(',').map(Number); this.on.aim?.({ angle, side, top, elev, x, y, jump: !!jump }); }
     if (this.size > 2) { if (!this.begun && (this.full || log.length) && this.seat >= 0) { this.begun = true; this.on.join?.(); } } else if (!had && this.guest) this.on.join?.(); this.on.log?.();
   }
@@ -125,9 +141,11 @@ export class Room {
     this.sending = false;
   }
   aim(a) { const text = [a.angle.toFixed(4), a.side.toFixed(2), a.top.toFixed(2), a.elev.toFixed(3), a.x.toFixed(4), a.y.toFixed(4), +a.jump].join(); if (text === this.aimText || Date.now() - this.aimAt < 300 || this.closed) return; this.aimText = text; this.aimAt = Date.now(); this.data.put(`rooms/${this.id}/aim/${this.me}`, text, TIME.aim).catch(() => {}); }
+  // Báo cho phòng biết mình đang xem lại, ghi ghép vào dòng ngắm để bản cũ vẫn đọc được
+  film(on) { if (this.closed || on === this.filming || Date.now() - this.filmAt < 900) return; this.filming = on; this.filmAt = Date.now(); this.data.put(`rooms/${this.id}/aim/${this.me}`, (this.aimText || '0,0,0,0,0,0,0') + (on ? ',film' : ''), TIME.aim).catch(() => { this.filming = !on; }); }
   away() { return this.seen ? Math.max(0, this.data.acc.now() - this.seen) / 1000 : 0; }   // số giây chưa thấy bên kia
   end(why) { if (this.closed) return; this.stop(); this.on.end?.(why); }
-  stop() { this.closed = true; clearInterval(this.beat); this.watcher?.stop(); }
+  stop() { this.closed = true; clearInterval(this.beat); this.watcher?.stop(); this.cast?.close(); }
   // Riêng phòng 3, 4 người: đổi chỗ khi còn chờ, rời phòng, cho máy thay người mất mạng, dừng trận
   async sit(slot, person) { await this.data.put(`rooms/${this.id}/${SEATS[slot]}`, person); }
   async quit() { this.wipe(); if (this.voiceText?.includes(this.me)) this.voice('').catch(() => {}); const mine = SEATS[this.seat], at = 'rooms/' + this.id, others = this.slots.some((o, p) => o && o.uid !== this.me && !this.gone[o.uid]), host = !this.seat; this.stop(); if (this.begun ? !others : host) await this.data.del(at).catch(() => {}); else if (!this.begun) await this.data.del(`${at}/${mine}`).catch(() => {}); else try { await this.data.put(`${at}/gone/${this.me}`, NOW); const r = await this.data.get(at); if (r && [r.info?.host, r.guest?.uid, r.g2?.uid, r.g3?.uid].every(u => !u || r.gone?.[u])) await this.data.del(at); } catch { /* phòng đã xóa rồi */ } }
