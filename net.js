@@ -75,8 +75,9 @@ export class Data {
 // Phòng 2 người có guest; phòng 3, 4 người (info.n) thêm chỗ g2, g3. Rời giữa trận thì ghi vào gone chứ không xóa phòng, để người khác đánh tiếp.
 export const SEATS = ['info', 'guest', 'g2', 'g3'];
 export class Room {
-  constructor(data, id, me, hooks) { this.data = data; this.id = id; this.me = me; this.on = hooks; this.next = 0; this.queue = []; this.out = []; this.sending = false; this.info = null; this.guest = null; this.linked = true; this.closed = false; this.aimText = ''; this.aimAt = 0; this.first = true; this.slots = []; this.gone = {}; this.stopped = null; this.begun = false; this.eye = null; }
+  constructor(data, id, me, hooks) { this.data = data; this.id = id; this.me = me; this.on = hooks; this.next = 0; this.queue = []; this.out = []; this.sending = false; this.info = null; this.guest = null; this.linked = true; this.closed = false; this.aimText = ''; this.aimAt = 0; this.first = true; this.slots = []; this.gone = {}; this.stopped = null; this.begun = false; this.eye = null; this.gears = {}; this.heard = {}; this.slot = 0; }
   static async open(data, me, info, id = randomId(10)) { await data.put(`rooms/${id}/info`, { ...info, host: me, t: NOW }); return id; }
+  static VER = 2;   // bản cũ hơn mức phòng yêu cầu (info.v) thì máy chủ không cho vào, vì không biết giữ luật chung của phòng
   get size() { return this.info?.n || 2; }
   get seat() { return this.info?.host === this.me ? 0 : this.size < 3 ? 1 : this.slots.findIndex(o => o?.uid === this.me); }
   get full() { return this.slots.every(Boolean); }
@@ -93,11 +94,21 @@ export class Room {
     const had = this.guest; this.info = t.info; this.guest = t.guest || null; this.seen = t.seen?.[this.peer] || 0; if (!had && this.guest) this.pulse();
     this.slots = [{ ...t.info, uid: t.info.host }, t.guest || null, t.g2 || null, t.g3 || null].slice(0, this.size); this.gone = t.gone || {}; this.seenAll = t.seen || {}; this.stopped = t.stop || null;
     const log = t.log ? Object.entries(t.log).filter(([, v]) => v).map(([k, v]) => [+k, v]).sort((a, b) => a[0] - b[0]) : [];
-    if (this.first) { this.first = false; this.past = log.map(([, v]) => ({ by: v.by, ...JSON.parse(v.d) })); this.next = log.length; }
+    const fresh = this.first; if (this.first) { this.first = false; this.past = log.map(([, v]) => ({ by: v.by, ...JSON.parse(v.d) })); this.next = log.length; }
     else for (const [n, v] of log) if (n === this.next) { this.next++; if (this.out[0]?.n === n && v.by === this.me) continue; this.queue.push({ by: v.by, ...JSON.parse(v.d) }); }
+    if (JSON.stringify(t.gear || {}) !== JSON.stringify(this.gears)) { this.gears = structuredClone(t.gear || {}); this.on.gear?.(); }
+    this.readChat(t.chat || {}, fresh);
     const a = t.aim?.[this.eye || this.peer]; if (a && a !== this.peerAim) { this.peerAim = a; const [angle, side, top, elev, x, y, jump] = a.split(',').map(Number); this.on.aim?.({ angle, side, top, elev, x, y, jump: !!jump }); }
     if (this.size > 2) { if (!this.begun && (this.full || log.length) && this.seat >= 0) { this.begun = true; this.on.join?.(); } } else if (!had && this.guest) this.on.join?.(); this.on.log?.();
   }
+  // Chat: mỗi người có 10 ô xoay vòng, ghi đè ô cũ nhất, nên phòng không phình ra. Tin mới nhận ra nhờ giờ của máy chủ.
+  readChat(c, fresh) {
+    const got = []; for (const by in c) for (const k in c[by]) { const v = c[by][k], id = by + '/' + k; if (!v || this.heard[id] === v.t) continue; this.heard[id] = v.t; if (by === this.me) { if (fresh) got.push({ by, t: v.t, d: v.d, mine: true }); } else got.push({ by, t: v.t, d: v.d }); }
+    if (!got.length) return; got.sort((a, b) => a.t - b.t); if (fresh) { this.slot = got.filter(m => m.mine).length % 10; this.oldChat = got; } else got.forEach(m => this.on.chat?.(m));
+  }
+  chat(d) { const k = this.slot; this.slot = (k + 1) % 10; return this.data.put(`rooms/${this.id}/chat/${this.me}/${k}`, { d, t: NOW }); }
+  wipe() { return this.data.del(`rooms/${this.id}/chat/${this.me}`).catch(() => {}); }   // hết trận thì xóa hết tin của mình trên máy chủ
+  gear(text) { return this.data.put(`rooms/${this.id}/gear/${this.me}`, text); }
   send(msg) { this.out.push({ msg }); this.flush(); }
   async flush() {
     if (this.sending || this.closed) return; this.sending = true; let wait = 700;
@@ -117,7 +128,7 @@ export class Room {
   stop() { this.closed = true; clearInterval(this.beat); this.watcher?.stop(); }
   // Riêng phòng 3, 4 người: đổi chỗ khi còn chờ, rời phòng, cho máy thay người mất mạng, dừng trận
   async sit(slot, person) { await this.data.put(`rooms/${this.id}/${SEATS[slot]}`, person); }
-  async quit() { const mine = SEATS[this.seat], at = 'rooms/' + this.id, others = this.slots.some((o, p) => o && o.uid !== this.me && !this.gone[o.uid]), host = !this.seat; this.stop(); if (this.begun ? !others : host) await this.data.del(at).catch(() => {}); else if (!this.begun) await this.data.del(`${at}/${mine}`).catch(() => {}); else try { await this.data.put(`${at}/gone/${this.me}`, NOW); const r = await this.data.get(at); if (r && [r.info?.host, r.guest?.uid, r.g2?.uid, r.g3?.uid].every(u => !u || r.gone?.[u])) await this.data.del(at); } catch { /* phòng đã xóa rồi */ } }
+  async quit() { this.wipe(); const mine = SEATS[this.seat], at = 'rooms/' + this.id, others = this.slots.some((o, p) => o && o.uid !== this.me && !this.gone[o.uid]), host = !this.seat; this.stop(); if (this.begun ? !others : host) await this.data.del(at).catch(() => {}); else if (!this.begun) await this.data.del(`${at}/${mine}`).catch(() => {}); else try { await this.data.put(`${at}/gone/${this.me}`, NOW); const r = await this.data.get(at); if (r && [r.info?.host, r.guest?.uid, r.g2?.uid, r.g3?.uid].every(u => !u || r.gone?.[u])) await this.data.del(at); } catch { /* phòng đã xóa rồi */ } }
   drop(uid) { this.data.put(`rooms/${this.id}/gone/${uid}`, NOW).catch(() => {}); }
   halt(text) { this.data.put(`rooms/${this.id}/stop`, text).catch(() => {}); }
   async leave() { const last = this.out.map(o => o.msg); this.stop(); void last; await this.data.del('rooms/' + this.id).catch(() => {}); }
