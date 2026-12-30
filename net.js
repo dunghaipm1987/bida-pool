@@ -1,0 +1,112 @@
+// Nối mạng qua Firebase bằng REST và EventSource, không dùng thư viện ngoài. File này không đụng tới giao diện.
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+export const LINK = { config: null };   // {apiKey, databaseURL, site, token?, account?}: hai mục cuối chỉ để thử với máy chủ giả
+const TOKEN = 'https://securetoken.googleapis.com/v1/token', ACCOUNT = 'https://identitytoolkit.googleapis.com/v1';
+export const ready = () => !!(LINK.config?.apiKey && LINK.config.databaseURL && LINK.config.site);
+// Mạng điện thoại chập chờn có thể treo một yêu cầu mãi mãi, nên yêu cầu nào cũng có hạn; quá hạn thì báo lỗi để nơi gọi gửi lại.
+export const TIME = { ask: 10000, aim: 3000, quiet: 50000 };   // quiet: Firebase báo còn sống mỗi 30 giây, lâu hơn thế là đường nhận tin đã chết
+const ask = (url, o = {}, ms = TIME.ask) => { const c = new AbortController(); setTimeout(() => c.abort(), ms); return fetch(url, { ...o, signal: c.signal }); };
+const NOW = { '.sv': 'timestamp' };
+export const randomId = (n, set = 'abcdefghjkmnpqrstuvwxyz23456789') => { const a = crypto.getRandomValues(new Uint8Array(n)); return Array.from(a, v => set[v % set.length]).join(''); };
+
+// ---- Tài khoản ----
+export class Account {
+  constructor(saved, keep) { this.refresh = saved?.refresh || null; this.uid = saved?.uid || null; this.keep = keep; this.id = null; this.until = 0; this.skew = 0; this.busy = null; }
+  get in() { return !!this.refresh; }
+  save() { this.keep(this.refresh ? { refresh: this.refresh, uid: this.uid } : null); }
+  async token(force = false) {
+    if (!this.refresh) throw new Error('Chưa đăng nhập'); if (!force && this.id && Date.now() < this.until) return this.id;
+    return this.busy ||= (async () => {
+      try {
+        const r = await ask(`${LINK.config.token || TOKEN}?key=${LINK.config.apiKey}`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: this.refresh }) }), d = await r.json();
+        if (!r.ok) { if (r.status === 400 || r.status === 403) { this.out(); throw Object.assign(new Error('Phiên đăng nhập đã hết, hãy đăng nhập lại'), { gone: true }); } throw new Error('Máy chủ đăng nhập đang bận'); }
+        this.id = d.id_token; this.refresh = d.refresh_token; this.uid = d.user_id; this.until = Date.now() + (+d.expires_in - 300) * 1000; this.save(); return this.id;
+      } finally { this.busy = null; }
+    })();
+  }
+  out() { this.refresh = this.id = this.uid = null; this.save(); }
+  now() { return Date.now() + this.skew; }
+  // Đăng nhập: mở trang web bằng trình duyệt thật (Google chặn đăng nhập bên trong app), rồi chờ trang đó gửi phiên về qua một ô dùng một lần
+  async login(open, onCode, alive) {
+    const id = randomId(40), check = String(crypto.getRandomValues(new Uint32Array(1))[0] % 9000 + 1000); onCode(check); open(`${LINK.config.site}/login.html#${id}.${check}`);
+    for (let i = 0; i < 90 && alive(); i++) {
+      await sleep(2000); if (!alive()) return false; let d = null; try { const r = await ask(`${LINK.config.databaseURL}/handoff/${id}.json`); if (r.ok) d = await r.json(); } catch { continue; }
+      if (d?.r) { fetch(`${LINK.config.databaseURL}/handoff/${id}.json`, { method: 'DELETE' }).catch(() => {}); this.refresh = d.r; await this.token(true); return true; }
+    }
+    return false;
+  }
+  async remove() { const r = await ask(`${LINK.config.account || ACCOUNT}/accounts:delete?key=${LINK.config.apiKey}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken: await this.token(true) }) }); if (!r.ok) throw new Error('Chưa xóa được tài khoản, hãy đăng nhập lại rồi thử'); this.out(); }
+}
+
+// ---- Cơ sở dữ liệu ----
+export class Data {
+  constructor(acc) { this.acc = acc; }
+  async url(path, force) { return `${LINK.config.databaseURL}/${path}.json?auth=${await this.acc.token(force)}`; }
+  async req(method, path, body, ms) {
+    for (let i = 0; ; i++) {
+      const r = await ask(await this.url(path, i > 0), { method, body: body === undefined ? undefined : JSON.stringify(body) }, ms);
+      if (r.ok) return r.json(); if (r.status === 401 && !i) continue;   // vé hết hạn: xin vé mới rồi thử lại một lần
+      throw Object.assign(new Error(r.status === 401 || r.status === 403 ? 'Không được phép' : 'Máy chủ báo lỗi ' + r.status), { denied: r.status === 401 || r.status === 403 });
+    }
+  }
+  get(p) { return this.req('GET', p); } put(p, v, ms) { return this.req('PUT', p, v, ms); } patch(p, v) { return this.req('PATCH', p, v); } del(p) { return this.req('DELETE', p); }
+  async stamp(path, more) { const a = Date.now(), r = await this.put(path, more ? { ...more, t: NOW } : NOW), b = Date.now(), t = more ? r?.t : r; if (typeof t === 'number') this.acc.skew = t - (a + b) / 2; }
+  // Theo dõi một nhánh: giữ bản sao và gọi lại mỗi khi đổi. Đứt mạng thì tự nối lại với vé mới.
+  watch(path, onChange, onLink = () => {}) {
+    const w = { tree: null, off: false, es: null }; let wait = 1000, timer = null, heard = Date.now();
+    const set = (p, v, merge) => {
+      const keys = p.split('/').filter(Boolean); if (merge) { for (const k in v) set(p + '/' + k, v[k]); return; }
+      if (!keys.length) { w.tree = v; return; } let o = w.tree = w.tree && typeof w.tree === 'object' ? w.tree : {}; for (const k of keys.slice(0, -1)) o = o[k] = o[k] && typeof o[k] === 'object' ? o[k] : {};
+      if (v === null) delete o[keys.at(-1)]; else o[keys.at(-1)] = v;
+    };
+    const again = err => { w.es?.close(); w.es = null; if (w.off || timer) return; onLink(false, err); timer = setTimeout(() => { timer = null; start(); }, wait); wait = Math.min(10000, wait * 1.7); };
+    const start = async () => {
+      let u; try { u = await this.url(path, wait > 1000); } catch (e) { if (e.gone) { w.off = true; onLink(false, e); return; } again(e); return; } if (w.off) return;
+      heard = Date.now(); const es = w.es = new EventSource(u), take = merge => e => { heard = Date.now(); const d = JSON.parse(e.data); set(d.path, d.data, merge); wait = 1000; onLink(true); onChange(w.tree); };
+      es.addEventListener('keep-alive', () => heard = Date.now()); es.addEventListener('put', take(false)); es.addEventListener('patch', take(true)); es.addEventListener('cancel', () => again(Object.assign(new Error('Không được phép'), { denied: true }))); es.addEventListener('auth_revoked', () => again()); es.onerror = () => { if (w.es === es) again(); };
+    };
+    const guard = setInterval(() => { if (w.es && Date.now() - heard > TIME.quiet) again(); }, Math.min(5000, TIME.quiet / 4));
+    start(); w.stop = () => { w.off = true; clearInterval(guard); clearTimeout(timer); w.es?.close(); }; w.kick = () => { if (!w.off && !w.es && !timer) start(); }; return w;
+  }
+}
+
+// ---- Phòng đấu ----
+// Nhật ký phòng chỉ ghi nối tiếp, mỗi mục một số thứ tự. Ai đánh thì người đó ghi; máy bên kia mô phỏng lại đúng cú đó bằng cùng lõi vật lý.
+export class Room {
+  constructor(data, id, me, hooks) { this.data = data; this.id = id; this.me = me; this.on = hooks; this.next = 0; this.queue = []; this.out = []; this.sending = false; this.info = null; this.guest = null; this.linked = true; this.closed = false; this.aimText = ''; this.aimAt = 0; this.first = true; }
+  static async open(data, me, info, id = randomId(10)) { await data.put(`rooms/${id}/info`, { ...info, host: me, t: NOW }); return id; }
+  get seat() { return this.info?.host === this.me ? 0 : 1; }
+  get peer() { return this.seat ? this.info?.host : this.guest?.uid; }
+  start() {
+    this.watcher = this.data.watch('rooms/' + this.id, t => this.read(t), (ok, err) => { this.linked = ok; if (err?.denied) this.fails = (this.fails || 0) + 1; else if (ok) this.fails = 0; if (this.fails > 2) this.end('Phòng đã đóng'); this.on.link?.(ok); });
+    this.beat = setInterval(() => this.pulse(), 20000); this.pulse();
+  }
+  pulse() { if (!this.closed && this.guest) this.data.stamp(`rooms/${this.id}/seen/${this.me}`).catch(() => {}); }
+  read(t) {
+    if (this.closed) return; if (!t) { if (this.info) this.end('Phòng đã đóng'); return; } if (!t.info) return;
+    const had = this.guest; this.info = t.info; this.guest = t.guest || null; this.seen = t.seen?.[this.peer] || 0; if (!had && this.guest) this.pulse();
+    const log = t.log ? Object.entries(t.log).filter(([, v]) => v).map(([k, v]) => [+k, v]).sort((a, b) => a[0] - b[0]) : [];
+    if (this.first) { this.first = false; this.past = log.map(([, v]) => ({ by: v.by, ...JSON.parse(v.d) })); this.next = log.length; }
+    else for (const [n, v] of log) if (n === this.next) { this.next++; if (this.out[0]?.n === n && v.by === this.me) continue; this.queue.push({ by: v.by, ...JSON.parse(v.d) }); }
+    const a = t.aim?.[this.peer]; if (a && a !== this.peerAim) { this.peerAim = a; const [angle, side, top, elev, x, y, jump] = a.split(',').map(Number); this.on.aim?.({ angle, side, top, elev, x, y, jump: !!jump }); }
+    if (!had && this.guest) this.on.join?.(); this.on.log?.();
+  }
+  send(msg) { this.out.push({ msg }); this.flush(); }
+  async flush() {
+    if (this.sending || this.closed) return; this.sending = true; let wait = 700;
+    while (this.out.length && !this.closed) {
+      const e = this.out[0]; if (e.n === undefined) e.n = this.next;
+      try { await this.data.put(`rooms/${this.id}/log/${e.n}`, { by: this.me, d: JSON.stringify(e.msg) }); this.next = Math.max(this.next, e.n + 1); this.out.shift(); wait = 700; }
+      catch (err) {
+        if (err.denied) { const v = await this.data.get(`rooms/${this.id}/log/${e.n}`).catch(() => undefined); if (v?.by === this.me && v.d === JSON.stringify(e.msg)) { this.next = Math.max(this.next, e.n + 1); this.out.shift(); continue; } if (v) { this.out.shift(); this.on.clash?.(e.msg); continue; } }   // đã ghi rồi mà mất hồi âm, hoặc bên kia ghi trước
+        await sleep(wait); wait = Math.min(8000, wait * 1.6);
+      }
+    }
+    this.sending = false;
+  }
+  aim(a) { const text = [a.angle.toFixed(4), a.side.toFixed(2), a.top.toFixed(2), a.elev.toFixed(3), a.x.toFixed(4), a.y.toFixed(4), +a.jump].join(); if (text === this.aimText || Date.now() - this.aimAt < 300 || this.closed) return; this.aimText = text; this.aimAt = Date.now(); this.data.put(`rooms/${this.id}/aim/${this.me}`, text, TIME.aim).catch(() => {}); }
+  away() { return this.seen ? Math.max(0, this.data.acc.now() - this.seen) / 1000 : 0; }   // số giây chưa thấy bên kia
+  end(why) { if (this.closed) return; this.stop(); this.on.end?.(why); }
+  stop() { this.closed = true; clearInterval(this.beat); this.watcher?.stop(); }
+  async leave() { const last = this.out.map(o => o.msg); this.stop(); void last; await this.data.del('rooms/' + this.id).catch(() => {}); }
+}
