@@ -98,6 +98,7 @@ export class Room {
     else for (const [n, v] of log) if (n === this.next) { this.next++; if (this.out[0]?.n === n && v.by === this.me) continue; this.queue.push({ by: v.by, ...JSON.parse(v.d) }); }
     if (JSON.stringify(t.gear || {}) !== JSON.stringify(this.gears)) { this.gears = structuredClone(t.gear || {}); this.on.gear?.(); }
     this.readChat(t.chat || {}, fresh);
+    const calls = JSON.stringify(t.voice || {}); if (calls !== this.voiceText) { this.voiceText = calls; this.on.voice?.(JSON.parse(calls)); }
     const a = t.aim?.[this.eye || this.peer]; if (a && a !== this.peerAim) { this.peerAim = a; const [angle, side, top, elev, x, y, jump] = a.split(',').map(Number); this.on.aim?.({ angle, side, top, elev, x, y, jump: !!jump }); }
     if (this.size > 2) { if (!this.begun && (this.full || log.length) && this.seat >= 0) { this.begun = true; this.on.join?.(); } } else if (!had && this.guest) this.on.join?.(); this.on.log?.();
   }
@@ -108,6 +109,7 @@ export class Room {
   }
   chat(d) { const k = this.slot; this.slot = (k + 1) % 10; return this.data.put(`rooms/${this.id}/chat/${this.me}/${k}`, { d, t: NOW }); }
   wipe() { return this.data.del(`rooms/${this.id}/chat/${this.me}`).catch(() => {}); }   // hết trận thì xóa hết tin của mình trên máy chủ
+  voice(path, v) { const at = `rooms/${this.id}/voice/${this.me}${path ? '/' + path : ''}`; return v === undefined ? this.data.del(at) : this.data.put(at, v); }   // lời chào để hai máy gọi thoại tìm thấy nhau
   gear(text) { return this.data.put(`rooms/${this.id}/gear/${this.me}`, text); }
   send(msg) { this.out.push({ msg }); this.flush(); }
   async flush() {
@@ -128,7 +130,7 @@ export class Room {
   stop() { this.closed = true; clearInterval(this.beat); this.watcher?.stop(); }
   // Riêng phòng 3, 4 người: đổi chỗ khi còn chờ, rời phòng, cho máy thay người mất mạng, dừng trận
   async sit(slot, person) { await this.data.put(`rooms/${this.id}/${SEATS[slot]}`, person); }
-  async quit() { this.wipe(); const mine = SEATS[this.seat], at = 'rooms/' + this.id, others = this.slots.some((o, p) => o && o.uid !== this.me && !this.gone[o.uid]), host = !this.seat; this.stop(); if (this.begun ? !others : host) await this.data.del(at).catch(() => {}); else if (!this.begun) await this.data.del(`${at}/${mine}`).catch(() => {}); else try { await this.data.put(`${at}/gone/${this.me}`, NOW); const r = await this.data.get(at); if (r && [r.info?.host, r.guest?.uid, r.g2?.uid, r.g3?.uid].every(u => !u || r.gone?.[u])) await this.data.del(at); } catch { /* phòng đã xóa rồi */ } }
+  async quit() { this.wipe(); if (this.voiceText?.includes(this.me)) this.voice('').catch(() => {}); const mine = SEATS[this.seat], at = 'rooms/' + this.id, others = this.slots.some((o, p) => o && o.uid !== this.me && !this.gone[o.uid]), host = !this.seat; this.stop(); if (this.begun ? !others : host) await this.data.del(at).catch(() => {}); else if (!this.begun) await this.data.del(`${at}/${mine}`).catch(() => {}); else try { await this.data.put(`${at}/gone/${this.me}`, NOW); const r = await this.data.get(at); if (r && [r.info?.host, r.guest?.uid, r.g2?.uid, r.g3?.uid].every(u => !u || r.gone?.[u])) await this.data.del(at); } catch { /* phòng đã xóa rồi */ } }
   drop(uid) { this.data.put(`rooms/${this.id}/gone/${uid}`, NOW).catch(() => {}); }
   halt(text) { this.data.put(`rooms/${this.id}/stop`, text).catch(() => {}); }
   async leave() { const last = this.out.map(o => o.msg); this.stop(); void last; await this.data.del('rooms/' + this.id).catch(() => {}); }
