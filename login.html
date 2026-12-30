@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><title>Đăng nhập Bida Pool</title>
+<style>:root{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0a1614;color:#f1ead9;font:17px/1.5 Bahnschrift,"Segoe UI",sans-serif}main{width:min(430px,88vw);padding:28px 0}h1{font-size:32px;font-weight:600;margin:0 0 12px}p{color:#b9af9b;margin:0 0 16px}b{display:block;font-size:46px;letter-spacing:.14em;color:#d6a653;margin:4px 0 16px}button{font:inherit;font-size:19px;background:#d6a653;color:#1a1206;border:0;border-radius:6px;padding:12px 24px;cursor:pointer}button:disabled{opacity:.5}button:focus-visible{outline:2px solid #f1ead9;outline-offset:3px}#msg{min-height:3em;margin-top:18px;color:#f1ead9}</style></head>
+<body><main><h1>Đăng nhập Bida Pool</h1><p id="ask">Chỉ tiếp tục khi game trên máy của bạn đang hiện đúng số này:</p><b id="num"></b><button id="go" disabled>Đăng nhập bằng Google</button><p id="msg" role="status">Đang tải…</p></main>
+<script type="module">
+import cfg from './config.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js';
+import { initializeAuth, inMemoryPersistence, browserPopupRedirectResolver, GoogleAuthProvider, signInWithPopup } from 'https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js';
+const $ = id => document.getElementById(id), [id, num] = location.hash.slice(1).split('.'), say = t => $('msg').textContent = t; history.replaceState(null, '', location.pathname);
+if (!/^[a-z0-9]{40}$/.test(id || '') || !/^\d{4}$/.test(num || '')) { $('ask').textContent = 'Trang này được mở từ trong game. Hãy vào game, bấm Chơi qua mạng rồi Đăng nhập bằng Google.'; $('go').hidden = true; say(''); }
+else {
+  $('num').textContent = num; const auth = initializeAuth(initializeApp(cfg), { persistence: inMemoryPersistence, popupRedirectResolver: browserPopupRedirectResolver }), google = new GoogleAuthProvider(); google.setCustomParameters({ prompt: 'select_account' }); auth.languageCode = 'vi'; say(''); $('go').disabled = false;
+  $('go').onclick = async () => {
+    $('go').disabled = true; say('Chọn tài khoản trong cửa sổ Google…');
+    try {
+      const { user } = await signInWithPopup(auth, google), r = await fetch(`${cfg.databaseURL}/handoff/${id}.json?auth=${await user.getIdToken()}`, { method: 'PUT', body: JSON.stringify({ r: user.refreshToken, t: { '.sv': 'timestamp' } }) }); if (!r.ok) throw new Error('save');
+      $('go').hidden = true; $('ask').hidden = $('num').hidden = true; say('Đã đăng nhập. Bạn đóng trang này và quay lại game.');
+    } catch (e) { $('go').disabled = false; say(e.code === 'auth/popup-blocked' ? 'Trình duyệt đang chặn cửa sổ bật lên. Hãy cho phép rồi bấm lại.' : e.code === 'auth/popup-closed-by-user' || e.code === 'auth/cancelled-popup-request' ? 'Bạn đã đóng cửa sổ Google. Bấm lại để đăng nhập.' : e.code === 'auth/unauthorized-domain' ? 'Trang này chưa được khai báo trong Firebase (Authentication, Settings, Authorized domains).' : 'Chưa đăng nhập được. Kiểm tra mạng, hoặc vào lại từ game rồi thử lần nữa.'); }
+  };
+}
+</script></body></html>
