@@ -54,15 +54,17 @@ export class Account {
 // ---- Cơ sở dữ liệu ----
 export class Data {
   constructor(acc) { this.acc = acc; }
-  async url(path, force) { return `${LINK.config.databaseURL}/${path}.json?auth=${await this.acc.token(force)}`; }
-  async req(method, path, body, ms) {
+  async url(path, force, q) { return `${LINK.config.databaseURL}/${path}.json?auth=${await this.acc.token(force)}${q ? '&' + q : ''}`; }
+  async req(method, path, body, ms, q) {
     for (let i = 0; ; i++) {
-      const r = await ask(await this.url(path, i > 0), { method, body: body === undefined ? undefined : JSON.stringify(body) }, ms);
+      const r = await ask(await this.url(path, i > 0, q), { method, body: body === undefined ? undefined : JSON.stringify(body) }, ms);
       if (r.ok) return r.json(); if (r.status === 401 && !i) continue;   // vé hết hạn: xin vé mới rồi thử lại một lần
       throw Object.assign(new Error(r.status === 401 || r.status === 403 ? 'Không được phép' : 'Máy chủ báo lỗi ' + r.status), { denied: r.status === 401 || r.status === 403 });
     }
   }
-  get(p) { return this.req('GET', p); } put(p, v, ms) { return this.req('PUT', p, v, ms); } patch(p, v) { return this.req('PATCH', p, v); } del(p) { return this.req('DELETE', p); }
+  get(p, q) { return this.req('GET', p, undefined, undefined, q); } put(p, v, ms) { return this.req('PUT', p, v, ms); } patch(p, v) { return this.req('PATCH', p, v); } del(p) { return this.req('DELETE', p); }
+  // Lúc trang đang đóng: không chờ xin vé mới, gửi kèm keepalive để trình duyệt gửi nốt khi đã tắt
+  bye(path) { const t = this.acc.id; if (!t || Date.now() > (this.acc.until || 0)) return; try { fetch(`${LINK.config.databaseURL}/${path}.json?auth=${t}`, { method: 'PUT', body: JSON.stringify(NOW), keepalive: true }).catch(() => {}); } catch { /* trang đã đóng hẳn */ } }
   async stamp(path, more) { const a = Date.now(), r = await this.put(path, more ? { ...more, t: NOW } : NOW), b = Date.now(), t = more ? r?.t : r; if (typeof t === 'number') this.acc.skew = t - (a + b) / 2; }
   // Theo dõi một nhánh: giữ bản sao và gọi lại mỗi khi đổi. Đứt mạng thì tự nối lại với vé mới.
   watch(path, onChange, onLink = () => {}) {
@@ -89,24 +91,28 @@ export class Data {
 export const SEATS = ['info', 'guest', 'g2', 'g3'];
 export class Room {
   constructor(data, id, me, hooks) { this.data = data; this.id = id; this.me = me; this.on = hooks; this.next = 0; this.queue = []; this.out = []; this.sending = false; this.info = null; this.guest = null; this.linked = true; this.closed = false; this.aimText = ''; this.aimAt = 0; this.first = true; this.slots = []; this.gone = {}; this.stopped = null; this.begun = false; this.eye = null; this.gears = {}; this.heard = {}; this.slot = 0; this.crowd = new Crowd(); this.cast = null; this.films = new Set(); this.filming = false; this.filmAt = 0; }
-  static async open(data, me, info, id = randomId(10)) { await data.put(`rooms/${id}/info`, { ...info, host: me, t: NOW }); return id; }
+  // Mỗi tài khoản 30 giây mới được tạo một phòng: máy chủ chỉ nhận phòng có mã vừa ghi trong made
+  static async open(data, me, info, id = randomId(10)) { await data.put('made/' + me, { rid: id, t: NOW }).catch(e => { throw e.denied ? Object.assign(new Error('Bạn vừa tạo phòng xong, chờ khoảng 30 giây rồi tạo phòng mới.'), { denied: true }) : e; }); await data.put(`rooms/${id}/info`, { ...info, host: me, t: NOW }); data.put('ends/' + id, NOW).catch(() => {}); return id; }
   get fanN() { return this.crowd.n; } get hearts() { return this.crowd.hearts; }
-  static VER = 3;   // bản cũ hơn mức phòng yêu cầu (info.v) thì máy chủ không cho vào, vì không biết giữ luật chung của phòng
+  static VER = 4;   // bản cũ hơn mức phòng yêu cầu (info.v) thì máy chủ không cho vào, vì không biết giữ luật chung của phòng
   get size() { return this.info?.n || 2; }
   get seat() { return this.info?.host === this.me ? 0 : this.size < 3 ? 1 : this.slots.findIndex(o => o?.uid === this.me); }
   get full() { return this.slots.every(Boolean); }
   goneSeats() { return this.slots.flatMap((o, p) => o && this.gone[o.uid] ? [p] : []); }
+  byeOf(uid) { const b = this.byes?.[uid]; return !!b && b > (this.seenAll?.[uid] || 0); }   // đã đóng trò chơi và chưa mở lại
+  bye() { if (!this.closed && this.seat >= 0 && (this.guest || this.size > 2)) this.data.bye(`rooms/${this.id}/bye/${this.me}`); }
   awayOf(uid) { const t = this.seenAll?.[uid]; return t ? Math.max(0, this.data.acc.now() - t) / 1000 : 0; }
   get peer() { return this.seat ? this.info?.host : this.guest?.uid; }
   start() {
     this.watcher = this.data.watch('rooms/' + this.id, t => this.read(t), (ok, err) => { this.linked = ok; if (err?.denied) this.fails = (this.fails || 0) + 1; else if (ok) this.fails = 0; if (this.fails > 2) this.end('Phòng đã đóng'); this.on.link?.(ok); });
     this.beat = setInterval(() => this.pulse(), 20000); this.pulse();
   }
-  pulse() { if (!this.closed && (this.guest || this.size > 2 && this.seat >= 0)) this.data.stamp(`rooms/${this.id}/seen/${this.me}`).catch(() => {}); }
+  // Mỗi 20 giây báo mình còn đây; 5 phút một lần ghi giờ vào ends để người vào sảnh sau biết phòng nào đã bỏ hoang (10 phút không ai) mà dọn
+  pulse() { if (this.closed || this.seat < 0) return; this.data.stamp(`rooms/${this.id}/seen/${this.me}`).catch(() => {}); if ((this.beats = (this.beats || 0) + 1) % 15 === 1) this.data.put('ends/' + this.id, NOW).catch(() => {}); }
   read(t) {
     if (this.closed) return; if (!t) { if (this.info) this.end('Phòng đã đóng'); return; } if (!t.info) return;
     const had = this.guest; this.info = t.info; this.guest = t.guest || null; this.seen = t.seen?.[this.peer] || 0; if (!had && this.guest) this.pulse();
-    this.slots = [{ ...t.info, uid: t.info.host }, t.guest || null, t.g2 || null, t.g3 || null].slice(0, this.size); this.gone = t.gone || {}; this.seenAll = t.seen || {}; this.stopped = t.stop || null;
+    this.slots = [{ ...t.info, uid: t.info.host }, t.guest || null, t.g2 || null, t.g3 || null].slice(0, this.size); this.gone = t.gone || {}; this.seenAll = t.seen || {}; this.byes = t.bye || {}; this.stopped = t.stop || null;
     const log = t.log ? Object.entries(t.log).filter(([, v]) => v).map(([k, v]) => [+k, v]).sort((a, b) => a[0] - b[0]) : [];
     const fresh = this.first; if (this.first) { this.first = false; this.past = log.map(([, v]) => ({ by: v.by, ...JSON.parse(v.d) })); this.next = log.length; }
     else for (const [n, v] of log) if (n === this.next) { this.next++; if (this.out[0]?.n === n && v.by === this.me) continue; this.queue.push({ by: v.by, ...JSON.parse(v.d) }); }
